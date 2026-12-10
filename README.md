@@ -38,7 +38,7 @@ recording a `spielerplus-sync` tag and the SpielerPlus event's stable id
 
 ## Installation
 
-Requires Python 3.10+.
+Requires Python 3.10+. Prefer containers? See [Running with Docker](#running-with-docker).
 
 ```bash
 python -m venv .venv
@@ -78,7 +78,9 @@ cp .env.example .env
    `GOOGLE_CREDENTIALS_PATH`).
 3. Run `calendar-sync google-login` once — it opens a browser for
    consent and caches a refresh token at `GOOGLE_TOKEN_PATH`. Subsequent
-   `sync` runs (including on a headless server) reuse that token.
+   `sync` runs (including on a headless server) reuse that token. In a
+   container there is no browser, so use the copy/paste flow described in
+   [Headless Google login](#headless-google-login).
 
 ### Multiple jobs
 
@@ -221,6 +223,167 @@ Re-running `install-systemd.sh` (e.g. after changing `--on-calendar` or
 editing a template) is safe — it overwrites the installed unit files and
 re-enables the timer.
 
+## Running with Docker
+
+A container image is built from the `Dockerfile` in this repo and published to the GitHub
+Container Registry by `.github/workflows/docker.yml` (see
+[Publishing the image](#publishing-the-image)). It supports `linux/amd64`, `linux/arm64`
+and `linux/arm/v7`, so it also runs on a Raspberry Pi 2 or newer.
+
+By default the container runs `calendar-sync sync` in a loop, once every
+`SYNC_INTERVAL_SECONDS` (default `3600`, i.e. hourly). A failed run is logged and retried
+at the next interval; the container keeps running. It stops cleanly on `docker stop`.
+
+### Quick start (Docker Compose)
+
+Create a directory with this layout:
+
+```
+docker-compose.yml
+.env                          # SPIELERPLUS_EMAIL / SPIELERPLUS_PASSWORD (+ optional settings)
+config/
+  jobs.toml                   # your jobs, see "Multiple jobs" (paths below are container paths)
+  google_credentials.json     # OAuth client file from Google Cloud Console
+data/                         # holds the cached Google token(s); must be writable by uid 1000
+```
+
+`docker-compose.yml`:
+
+```yaml
+services:
+  calendar-sync:
+    image: ghcr.io/YOUR_GITHUB_USER/calendar-sync:latest   # lowercase!
+    restart: unless-stopped
+    init: true
+    env_file: .env
+    environment:                      # these override same-named values in .env
+      SYNC_INTERVAL_SECONDS: "3600"
+      CALENDAR_SYNC_JOBS_FILE: /config/jobs.toml   # remove if you only sync one profile via .env
+      GOOGLE_CREDENTIALS_PATH: /config/google_credentials.json
+      GOOGLE_TOKEN_PATH: /data/google_token.json
+      # CALENDAR_SYNC_USE_MEETING_TIME: "true"     # start events at the meeting time
+      # CALENDAR_SYNC_INCLUDE_LOCATION: "true"     # copy the event address into the location
+      # TZ: Europe/Vienna                          # timezone for log timestamps
+    volumes:
+      - ./config:/config:ro
+      - ./data:/data
+```
+
+Then:
+
+```bash
+mkdir -p config data && sudo chown 1000:1000 data   # the container runs as uid 1000, not root
+docker compose run --rm calendar-sync google-login  # one-time, see "Headless Google login"
+docker compose up -d
+docker compose logs -f                              # watch the sync runs
+```
+
+All settings from [Configuration](#configuration) work as environment variables (via `.env`
+or `environment:`). Inside the container the Google paths default to
+`/config/google_credentials.json` and `/data/google_token.json`. Relative paths (for example a
+per-job `google_token_path = "token_u7.json"`) resolve against `/data`; use absolute paths for
+anything under `/config`.
+
+### Headless Google login
+
+`calendar-sync google-login` normally opens a browser on the same machine, which a container
+doesn't have (without a cached token, `sync` fails with `could not locate runnable browser`).
+In the image, `google-login` is therefore replaced by a copy/paste flow. It still runs the
+tool's own login command for every job in your `jobs.toml`, so token files, scopes and formats
+are identical. Only the browser step differs:
+
+```bash
+docker compose run --rm calendar-sync google-login
+```
+
+1. The container prints a Google login link. Open it in a browser on **any** device (your
+   PC or phone; the Pi can stay headless).
+2. Sign in with the Google account that owns the calendar and approve access.
+3. The browser then shows an error page ("localhost refused to connect"). **That is
+   expected**, because nothing is listening there. Copy the **full URL** from the address bar.
+4. Paste it into the terminal and press Enter. The token is written to `/data`
+   (`./data/google_token.json` on the host). The login runs once per distinct token file:
+   jobs that share a `google_token_path` share one login, and a job with its own
+   `google_token_path` needs its own. Repeat steps 1 to 4 when prompted again.
+
+Afterwards run `docker compose up -d` (or `docker compose restart`) so the loop picks the
+token up. If the container logs `WARNING: no Google token yet` at startup, this step is
+still missing.
+
+Notes:
+
+- Create the OAuth client in Google Cloud Console as type **Desktop app**; other types won't
+  accept the `localhost` redirect.
+- If your OAuth consent screen is in **Testing** mode, Google expires the refresh token after
+  7 days and the sync stops with an authentication error. Publish the app ("In production")
+  to avoid this. For personal use it can stay unverified (you'll see a "Google hasn't
+  verified this app" screen during login).
+
+### Other commands
+
+Any arguments other than `loop` (the default) and `google-login` are passed to the
+`calendar-sync` CLI:
+
+```bash
+docker compose run --rm calendar-sync list-jobs        # resolved jobs and token paths
+docker compose run --rm calendar-sync list-events      # what SpielerPlus currently shows
+docker compose run --rm calendar-sync sync             # one sync right now
+docker compose run --rm calendar-sync sync --job u7    # only one job from jobs.toml
+```
+
+(`docker run` works the same way if you don't use Compose: mount the same two volumes, pass the
+environment, and append the command.)
+
+### Updating
+
+```bash
+docker compose pull && docker compose up -d
+```
+
+### Publishing the image
+
+`.github/workflows/docker.yml` builds the multi-arch image and pushes it to
+`ghcr.io/<owner>/<repo>` using the built-in `GITHUB_TOKEN` (no secrets to set up):
+
+| Trigger | Result |
+| --- | --- |
+| push to `main` | tags `latest`, `main` and `sha-<commit>` |
+| tag `v1.2.3` | tags `1.2.3`, `1.2` and `sha-<commit>` (the metadata action may also move `latest` for release tags) |
+| pull request | build only, nothing is pushed |
+
+To use it on your own copy: fork the repo and enable workflows in the **Actions** tab of the
+fork. The first build takes 10 to 20 minutes because of the ARM emulation; later builds use
+the cache. New GHCR packages are private by default. Either make the package public
+(Packages → Package settings → Change visibility) or log in on the machine that runs it:
+
+```bash
+echo "$GITHUB_PAT" | docker login ghcr.io -u YOUR_GITHUB_USER --password-stdin   # PAT with read:packages
+```
+
+Image names must be lowercase.
+
+To build locally instead:
+
+```bash
+docker build -t calendar-sync .
+# or, for another architecture (e.g. a Pi from a PC):
+docker buildx build --platform linux/arm/v7 -t calendar-sync --load .
+```
+
+The image runs as a non-root user and contains no credentials: `.env`, `jobs.toml`, the Google
+client file and the token are excluded by `.dockerignore` and are only ever mounted or passed
+at runtime. Keep your `.env` and `data/` out of version control.
+
+### Troubleshooting
+
+| Symptom | Likely cause |
+| --- | --- |
+| `webbrowser.Error: could not locate runnable browser` | No usable token at the job's token path. Run the [headless login](#headless-google-login) and check the path with `list-jobs`. |
+| `Permission denied` writing the token | `./data` isn't writable by uid 1000: `sudo chown -R 1000:1000 data`. |
+| Sync stops after about a week with an auth error | OAuth consent screen is in Testing mode; publish it (see above). |
+| `403` from SpielerPlus | See the Cloudflare note under [Caveats](#caveats--known-limitations); check the logs for the exact response. |
+| Events appear shifted by an hour | Check `CALENDAR_SYNC_TIMEZONE` (event timezone) and optionally `TZ` (container clock). |
+
 ## Development
 
 ```bash
@@ -257,6 +420,10 @@ tests/
   unit/
 jobs.example.toml        # Template for multi-job configuration (see above)
 systemd/                 # calendar-sync.service / .timer templates
+Dockerfile               # Container image (see Running with Docker)
+docker/                  # entrypoint.sh (sync loop) and google_login.py (headless login)
+docker-compose.yml       # Example Compose service
+.github/workflows/       # docker.yml builds and publishes the image to GHCR
 scripts/                 # install-systemd.sh / uninstall-systemd.sh
 ```
 
