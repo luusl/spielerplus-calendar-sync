@@ -76,15 +76,17 @@ class SpielerPlusClient:
             self._logged_in = True
             return
 
-        csrf_token = parser.extract_csrf_token(response.text)
-        response = self._post(
-            LOGIN_URL,
-            data={
-                "_csrf": csrf_token,
-                "LoginForm[email]": email,
-                "LoginForm[password]": password,
-            },
+        form = parser.parse_login_form(response.text)
+        logger.debug(
+            "login form fields: %s / %s", form.username_field, form.password_field
         )
+        data = dict(form.hidden_fields)
+        data[form.username_field] = email
+        data[form.password_field] = password
+        # Post where the form says to (like a browser), relative to the page
+        # that served it.
+        target = requests.compat.urljoin(response.url or LOGIN_URL, form.action) if form.action else LOGIN_URL
+        response = self._post(target, data=data)
 
         if parser.requires_login(response.text):
             raise AuthenticationError("login rejected: still on the login page")

@@ -13,6 +13,7 @@ unit tested against static fixtures without any network access.
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 
 from bs4 import BeautifulSoup, Tag
@@ -65,6 +66,52 @@ def extract_csrf_token(html: str) -> str:
     if field is None or not field.get("value"):
         raise ParseError("missing CSRF token on login page")
     return field["value"]
+
+
+@dataclass(frozen=True)
+class LoginForm:
+    """The login form as served: where to post it and how its fields are named."""
+
+    action: str | None
+    hidden_fields: dict[str, str]
+    """Hidden inputs to send back unchanged (notably the ``_csrf`` token)."""
+    username_field: str
+    password_field: str
+
+
+def parse_login_form(html: str) -> LoginForm:
+    """Read the login form from the login page.
+
+    The field names have changed before (``LoginForm[email]`` /
+    ``LoginForm[password]``, later ``username`` / ``password``), so they are
+    taken from the page: the form is the one containing the password input,
+    and the username is its email/text input.
+    """
+    soup = BeautifulSoup(html, "html.parser")
+    password = soup.select_one("form#login-form input[type='password'][name]") or soup.select_one(
+        "form input[type='password'][name]"
+    )
+    form = password.find_parent("form") if password is not None else None
+    if password is None or form is None:
+        raise ParseError("login form (with a password field) not found on login page")
+
+    hidden = {
+        field["name"]: field.get("value", "")
+        for field in form.select("input[type='hidden'][name]")
+    }
+    if not hidden.get("_csrf"):
+        raise ParseError("missing CSRF token on login page")
+
+    username = form.select_one("input[type='email'][name]") or form.select_one("input[type='text'][name]")
+    if username is None:
+        raise ParseError("login form has no email/username field")
+
+    return LoginForm(
+        action=form.get("action") or None,
+        hidden_fields=hidden,
+        username_field=username["name"],
+        password_field=password["name"],
+    )
 
 
 def parse_teams(html: str) -> list[Team]:
